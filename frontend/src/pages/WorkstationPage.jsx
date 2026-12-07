@@ -85,6 +85,10 @@ export default function WorkstationPage({ freezerType, onBack }) {
       setValues(valuesRef.current);
     }
     setDrafts((d) => ({ ...d, [key]: text }));
+    // A barcode has a fixed length, so commit it as soon as it is complete. Scanners set up
+    // without an Enter suffix (or with Tab) then still move on to the Inner NFC field.
+    if (key === "foamingBarcode" && BARCODE_RE.test(normalizeBarcode(text)))
+      handleBarcode(text);
   }
   function resetAll() {
     innerUidRef.current = "";
@@ -294,8 +298,10 @@ export default function WorkstationPage({ freezerType, onBack }) {
     setStatus({ type: "idle", message: `Cleared. ${readyMessage}` });
   }
 
+  // Scanners end a scan with Enter or Tab. Tab must not move focus away from the scan fields,
+  // and some Android keyboards report Enter only through keyCode 13.
   const enterKey = (handler) => (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" || e.key === "Tab" || e.keyCode === 13) {
       e.preventDefault();
       handler(e.currentTarget.value);
     }
