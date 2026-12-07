@@ -11,9 +11,12 @@ import {
 } from "lucide-react";
 import { saveCabinet } from "../services/api";
 import { useNfcReader } from "../hooks/useNfcReader";
-import { normalizeNfc, extractNfcUid } from "../utils/nfc";
+import { normalizeNfc, extractNfcUid, cleanCardId } from "../utils/nfc";
 
 const BARCODE_RE = /^F4\d{13}$/;
+// Every card has a unique UID; it is required to block a card being verified twice.
+const MISSING_UID = (position) =>
+  `Could not read the ${position} card ID (UID). Tap the card with the NFC reader and try again.`;
 // Inner and outer are two different physical cards. Reject the same card being tapped twice.
 const REJECT_SAME_CARD = true;
 const initial = {
@@ -23,7 +26,15 @@ const initial = {
   innerMac: "",
   outerMac: "",
 };
+// Text typed by a keyboard-wedge scanner/reader before Enter. Only committed values drive the workflow,
+// otherwise the first typed character would move focus to the next field mid-scan.
+const emptyDrafts = { foamingBarcode: "", innerNfc: "", outerNfc: "" };
 const normalizeBarcode = (value) => value.trim().toUpperCase();
+// Network errors, timeouts and 5xx can succeed on retry. 4xx (validation, duplicate) cannot.
+const isRetryable = (error) => {
+  const status = error?.response?.status;
+  return !status || status >= 500;
+};
 
 export default function WorkstationPage({ freezerType, onBack }) {
   // The foaming barcode is scanned only in Freezer Post. Freezer Pre goes straight to the NFC cards.
@@ -34,23 +45,46 @@ export default function WorkstationPage({ freezerType, onBack }) {
     : "Ready. Tap the Inner NFC card.";
 
   const [values, setValues] = useState(initial);
+  const [drafts, setDrafts] = useState(emptyDrafts);
   const [status, setStatus] = useState({ type: "idle", message: readyMessage });
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  const [mismatch, setMismatch] = useState(false); // "Not Matched" popup
+  // Blocking popup: { kind: "mismatch" } or { kind: "duplicate", message }. Stays until Close.
+  const [popup, setPopup] = useState(null);
+  const blocked = !!popup;
   const [toast, setToast] = useState(null);
   const barcodeRef = useRef(null);
   const innerRef = useRef(null);
   const outerRef = useRef(null);
   const valuesRef = useRef(initial); // latest values, readable from NFC events
   const savingRef = useRef(false);
-  const mismatchRef = useRef(false);
+  const blockedRef = useRef(false);
   const toastTimer = useRef(null);
   const innerUidRef = useRef("");
 
+  // Commit values. Committing a field also clears its typed draft.
   function apply(patch) {
     valuesRef.current = { ...valuesRef.current, ...patch };
     setValues(valuesRef.current);
+    const cleared = Object.keys(patch).filter((key) => key in emptyDrafts);
+    if (cleared.length)
+      setDrafts((d) => ({
+        ...d,
+        ...Object.fromEntries(cleared.map((key) => [key, ""])),
+      }));
+  }
+  function handleType(key, text) {
+    // Editing a committed field un-commits it, so the workflow waits for Enter again.
+    if (valuesRef.current[key]) {
+      const patch = { [key]: "" };
+      if (key === "innerNfc") {
+        patch.innerMac = "";
+        innerUidRef.current = "";
+      }
+      valuesRef.current = { ...valuesRef.current, ...patch };
+      setValues(valuesRef.current);
+    }
+    setDrafts((d) => ({ ...d, [key]: text }));
   }
   function resetAll() {
     innerUidRef.current = "";
@@ -66,26 +100,43 @@ export default function WorkstationPage({ freezerType, onBack }) {
 
   // Keep focus on the field that is waiting for the next scan.
   useEffect(() => {
-    if (mismatch) return;
+    if (blocked) return;
     if (!barcodeOk(values.foamingBarcode)) barcodeRef.current?.focus();
     else if (!values.innerNfc.trim()) innerRef.current?.focus();
     else if (!values.outerNfc.trim()) outerRef.current?.focus();
-  }, [values.foamingBarcode, values.innerNfc, values.outerNfc, mismatch]);
+  }, [values.foamingBarcode, values.innerNfc, values.outerNfc, blocked]);
 
   // While the popup is open, nothing is focused, so a scanner's Enter key cannot close it by accident.
   useEffect(() => {
-    if (mismatch) document.activeElement?.blur?.();
-  }, [mismatch]);
+    if (blocked) document.activeElement?.blur?.();
+  }, [blocked]);
+
+  function openPopup(next) {
+    blockedRef.current = true;
+    setPopup(next);
+  }
 
   // ---------- Compare, then auto-save or show the popup ----------
   function checkOuter(outerRaw, outerUid = "") {
+    if (!outerUid) {
+      apply({ outerNfc: "" });
+      setStatus({ type: "error", message: MISSING_UID("Outer") });
+      return;
+    }
+    if (REJECT_SAME_CARD && outerUid && outerUid === innerUidRef.current) {
+      apply({ outerNfc: "" });
+      setStatus({
+        type: "error",
+        message: "This is the Inner NFC card again. Tap the Outer NFC card.",
+      });
+      return;
+    }
     const outer = normalizeNfc(outerRaw);
     apply({ outerNfc: outer, outerMac: outerUid });
     if (normalizeNfc(valuesRef.current.innerNfc) === outer) {
       performSave();
     } else {
-      mismatchRef.current = true;
-      setMismatch(true);
+      openPopup({ kind: "mismatch" });
       setStatus({
         type: "error",
         message: "NOT MATCHED — Inner and Outer NFC values are different.",
@@ -93,9 +144,9 @@ export default function WorkstationPage({ freezerType, onBack }) {
     }
   }
 
-  function closeMismatch() {
-    mismatchRef.current = false;
-    setMismatch(false);
+  function closePopup() {
+    blockedRef.current = false;
+    setPopup(null);
     resetAll();
     setStatus({ type: "idle", message: readyMessage });
   }
@@ -127,11 +178,19 @@ export default function WorkstationPage({ freezerType, onBack }) {
       showToast("Cabinet saved successfully", "success");
     } catch (error) {
       const message =
-        error.response?.data?.message ||
+        error?.response?.data?.message ||
         "Unable to save. Check the connection and retry.";
       setStatus({ type: "error", message });
-      setSaveFailed(true); // scanned values are kept so the operator can retry
-      showToast(message, "error");
+      if (error?.response?.status === 409) {
+        // Card or barcode already verified in this area: block until the operator closes the popup.
+        openPopup({ kind: "duplicate", message });
+      } else if (isRetryable(error)) {
+        setSaveFailed(true); // scanned values are kept so the operator can retry
+        showToast(message, "error");
+      } else {
+        resetAll(); // retrying a rejected record can never succeed
+        showToast(message, "error");
+      }
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -139,8 +198,9 @@ export default function WorkstationPage({ freezerType, onBack }) {
   }
 
   // ---------- NFC tap (built-in reader) ----------
-  function handleNfcTag({ uid, serial }) {
-    if (savingRef.current || mismatchRef.current) return;
+  function handleNfcTag({ uid: rawUid, serial }) {
+    if (savingRef.current || blockedRef.current) return;
+    const uid = cleanCardId(rawUid); // all-zero ID = failed read, treated as missing
     const current = valuesRef.current;
     if (!barcodeOk(current.foamingBarcode)) {
       setStatus({
@@ -157,6 +217,13 @@ export default function WorkstationPage({ freezerType, onBack }) {
       });
       return;
     }
+    if (!uid && (!current.innerNfc.trim() || !current.outerNfc.trim())) {
+      setStatus({
+        type: "error",
+        message: MISSING_UID(current.innerNfc.trim() ? "Outer" : "Inner"),
+      });
+      return;
+    }
     if (!current.innerNfc.trim()) {
       innerUidRef.current = uid;
       apply({ innerNfc: serial, innerMac: uid });
@@ -167,13 +234,6 @@ export default function WorkstationPage({ freezerType, onBack }) {
       return;
     }
     if (!current.outerNfc.trim()) {
-      if (REJECT_SAME_CARD && uid && uid === innerUidRef.current) {
-        setStatus({
-          type: "error",
-          message: "This is the Inner NFC card again. Tap the Outer NFC card.",
-        });
-        return;
-      }
       checkOuter(serial, uid);
       return;
     }
@@ -188,19 +248,16 @@ export default function WorkstationPage({ freezerType, onBack }) {
   // ---------- keyboard-wedge / typed input (still supported) ----------
   function handleBarcode(value) {
     const normalized = normalizeBarcode(value);
-    apply({ foamingBarcode: value });
     if (!normalized) return;
-    if (normalized.length < 15) {
-      setStatus({
-        type: "error",
-        message: "Foaming Barcode must contain exactly 15 characters.",
-      });
-      return;
-    }
     if (!BARCODE_RE.test(normalized)) {
+      // Clear the field so the next scan is not appended to the rejected one.
+      setDrafts((d) => ({ ...d, foamingBarcode: "" }));
       setStatus({
         type: "error",
-        message: "Invalid barcode. Expected F4 followed by 13 digits.",
+        message:
+          normalized.length !== 15
+            ? `Foaming Barcode must contain exactly 15 characters (got ${normalized.length}: ${normalized}).`
+            : `Invalid barcode ${normalized}. Expected F4 followed by 13 digits.`,
       });
       return;
     }
@@ -211,18 +268,24 @@ export default function WorkstationPage({ freezerType, onBack }) {
     });
   }
   function handleInner(value) {
+    if (savingRef.current || blockedRef.current) return;
     const inner = normalizeNfc(value);
+    if (!inner) return;
     const innerMac = extractNfcUid(value);
+    if (!innerMac) {
+      setDrafts((d) => ({ ...d, innerNfc: "" }));
+      setStatus({ type: "error", message: MISSING_UID("Inner") });
+      return;
+    }
+    innerUidRef.current = innerMac; // lets the same-card check work for "UID;serial" readers too
     apply({ innerNfc: inner, innerMac });
-    innerUidRef.current = "";
-    if (inner)
-      setStatus({
-        type: "scanning",
-        message: "Inner NFC captured. Tap or scan Outer NFC.",
-      });
+    setStatus({
+      type: "scanning",
+      message: "Inner NFC captured. Tap or scan Outer NFC.",
+    });
   }
   function handleOuter(value) {
-    if (!value.trim() || savingRef.current || mismatchRef.current) return;
+    if (!value.trim() || savingRef.current || blockedRef.current) return;
     checkOuter(value, extractNfcUid(value));
   }
 
@@ -298,28 +361,41 @@ export default function WorkstationPage({ freezerType, onBack }) {
         </div>
       )}
 
-      {mismatch && (
+      {popup && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div
             role="alertdialog"
             aria-modal="true"
-            aria-labelledby="mismatch-title"
+            aria-labelledby="popup-title"
             className="w-full max-w-lg rounded-3xl bg-white p-7 text-center shadow-2xl"
           >
             <XCircle className="mx-auto text-red-600" size={72} />
             <h2
-              id="mismatch-title"
+              id="popup-title"
               className="mt-3 text-4xl font-extrabold text-red-600"
             >
-              NOT MATCHED
+              {popup.kind === "mismatch" ? "NOT MATCHED" : "ALREADY VERIFIED"}
             </h2>
-            <p className="mt-3 text-lg font-semibold text-slate-800">
-              Inner NFC and Outer NFC values are different.
-            </p>
-            <p className="mt-1 text-base text-slate-600">
-              This cabinet has 2 different NFC cards, so the cabinet is wrong.
-              Do not use it.
-            </p>
+            {popup.kind === "mismatch" ? (
+              <>
+                <p className="mt-3 text-lg font-semibold text-slate-800">
+                  Inner NFC and Outer NFC values are different.
+                </p>
+                <p className="mt-1 text-base text-slate-600">
+                  This cabinet has 2 different NFC cards, so the cabinet is
+                  wrong. Do not use it.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="mt-3 text-lg font-semibold text-slate-800">
+                  {popup.message}
+                </p>
+                <p className="mt-1 text-base text-slate-600">
+                  Nothing was saved. Check this cabinet with your supervisor.
+                </p>
+              </>
+            )}
             <div className="mt-5 space-y-2 rounded-xl bg-slate-100 p-3 text-left text-sm">
               {needsBarcode && (
                 <p>
@@ -329,13 +405,15 @@ export default function WorkstationPage({ freezerType, onBack }) {
               )}
               <p className="break-all">
                 <span className="font-bold">Inner:</span> {values.innerNfc}
+                {values.innerMac && ` (${values.innerMac})`}
               </p>
               <p className="break-all">
                 <span className="font-bold">Outer:</span> {values.outerNfc}
+                {values.outerMac && ` (${values.outerMac})`}
               </p>
             </div>
             <button
-              onClick={closeMismatch}
+              onClick={closePopup}
               className="mt-6 w-full rounded-xl bg-red-600 px-5 py-4 text-lg font-bold text-white hover:bg-red-700"
             >
               Close
@@ -419,10 +497,12 @@ export default function WorkstationPage({ freezerType, onBack }) {
                   />
                   <input
                     ref={field.ref}
-                    value={values[field.key]}
-                    onChange={(e) => apply({ [field.key]: e.target.value })}
+                    value={values[field.key] || drafts[field.key]}
+                    onChange={(e) => handleType(field.key, e.target.value)}
                     onKeyDown={field.onKeyDown}
-                    disabled={field.disabled || saving || mismatch}
+                    disabled={
+                      field.disabled || saving || blocked || saveFailed
+                    }
                     placeholder={field.placeholder}
                     inputMode="none"
                     autoComplete="off"

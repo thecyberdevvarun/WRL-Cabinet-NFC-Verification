@@ -48,3 +48,27 @@ GO
 CREATE INDEX IX_cabinet_nfc_created_at
 ON dbo.cabinet_nfc_verification (created_at);
 GO
+
+-- Every physical NFC card has a unique UID and is never reused.
+-- One row per card per verification; the unique key lets each card be verified once in each area
+-- (so the same cabinet can pass Freezer Pre and then Freezer Post, but never repeat an area).
+-- It also covers both columns at once: an Outer card can never reappear as an Inner card, and vice versa.
+CREATE TABLE dbo.cabinet_nfc_card (
+    id BIGINT IDENTITY(1,1) PRIMARY KEY,
+    verification_id BIGINT NOT NULL
+        CONSTRAINT FK_cabinet_nfc_card_verification
+        REFERENCES dbo.cabinet_nfc_verification (id),
+    area VARCHAR(20) NOT NULL,
+    card_position VARCHAR(5) NOT NULL,
+    uid VARCHAR(50) NOT NULL,
+
+    CONSTRAINT CK_cabinet_nfc_card_position
+        CHECK (card_position IN ('INNER', 'OUTER')),
+    CONSTRAINT UQ_cabinet_nfc_card_uid_area
+        UNIQUE (uid, area)
+);
+GO
+
+CREATE INDEX IX_cabinet_nfc_card_verification
+ON dbo.cabinet_nfc_card (verification_id);
+GO

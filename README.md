@@ -39,12 +39,14 @@ Matched cabinets are stored in SQL Server with the area (`FREEZER_PRE` or `FREEZ
 
 ## Key features
 
-- **Strict scan sequence:** Foaming Barcode, then Inner NFC, then Outer NFC. Steps cannot be skipped.
+- **Strict scan sequence:** Foaming Barcode (Freezer Post only), then Inner NFC, then Outer NFC. Steps cannot be skipped.
 - **Auto-save on match** with a success toast; no manual save step.
 - **Blocking "NOT MATCHED" popup** on mismatch. It stays until closed, ignores further scans while open, and cannot be dismissed accidentally by a scanner's Enter key.
 - **Same-card protection:** tapping the Inner card again as the Outer card is rejected.
+- **Card reuse protection:** every card UID is unique and can be verified once per area. A repeated card shows a blocking **ALREADY VERIFIED** popup with where and when it was first verified.
+- **Cross-check with MaterialBarcode:** the other production application writes `<card UID>/<serial>` into `MaterialBarcode.Serial2` for each body after Freezer Post. Before saving, the app looks up both card UIDs there; a card already on another body is blocked with the body serial.
 - **Two fixed workstations:** Freezer Pre and Freezer Post.
-- **One record per barcode per area**, enforced by a SQL unique constraint (also covers concurrent saves).
+- **One record per barcode in Freezer Post**, enforced by a filtered SQL unique index (also covers concurrent saves). Freezer Pre records have no barcode and are not deduplicated.
 - **Retry on failure:** if a save fails (network or database), scanned values are kept and a RETRY SAVE button appears.
 - **Double validation:** the same rules run in the UI and again on the server (Node backend or Android app), so the client is never trusted.
 - **Native NFC on Android:** the APK reads cards with the TC22's built-in reader; no PC reader program is needed.
@@ -68,10 +70,10 @@ Scan Foaming Barcode  ->  Tap Inner NFC  ->  Tap Outer NFC
 ```
 
 1. The operator picks a workstation (Freezer Pre or Freezer Post).
-2. The Foaming Barcode field is focused. The barcode must be `F4` followed by 13 digits.
+2. **Freezer Post only:** the Foaming Barcode field is focused. The barcode must be `F4` followed by 13 digits. Freezer Pre skips this step.
 3. The Inner NFC card is tapped, then the Outer NFC card.
 4. When the Outer value arrives, the app compares it with the Inner value and either saves or shows the popup.
-5. After a save, the form clears and focus returns to the barcode field for the next cabinet.
+5. After a save, the form clears and focus returns to the first field for the next cabinet.
 
 ## Architecture
 
@@ -143,32 +145,44 @@ Table `dbo.cabinet_nfc_verification` (see `database/schema.sql`):
 | Column              | Type            | Notes                                                  |
 | ------------------- | --------------- | ------------------------------------------------------ |
 | `id`                | BIGINT IDENTITY | Primary key                                            |
-| `foaming_barcode`   | VARCHAR(15)     | `F4` + 13 digits                                       |
+| `foaming_barcode`   | VARCHAR(15)     | `F4` + 13 digits; required in Post, NULL in Pre        |
 | `inner_ncf`         | VARCHAR(255)    | Inner NFC value (column name as in the existing table) |
 | `outer_nfc`         | VARCHAR(255)    | Outer NFC value                                        |
+| `inner_nfc_mac`     | VARCHAR(50)     | Inner card hardware UID (required)                     |
+| `outer_nfc_mac`     | VARCHAR(50)     | Outer card hardware UID (required)                     |
 | `area`              | VARCHAR(20)     | `FREEZER_PRE` or `FREEZER_POST`                        |
 | `validation_status` | VARCHAR(20)     | Always `MATCHED` (check constraint)                    |
 | `created_at`        | DATETIME2(0)    | Defaults to `SYSDATETIME()`                            |
 
 Constraints enforce the business rules at the database level:
 
-- `UNIQUE (foaming_barcode, area)`: a barcode can be verified once in each area.
+- Filtered unique index on `(foaming_barcode, area) WHERE foaming_barcode IS NOT NULL`: a barcode can be verified once in Freezer Post.
+- `CHECK`: barcode required in `FREEZER_POST`, NULL in `FREEZER_PRE`.
 - `CHECK (area IN ('FREEZER_PRE', 'FREEZER_POST'))`
 - `CHECK (validation_status = 'MATCHED')`: failed validations can never be stored.
 - An index on `created_at` supports date-wise reports.
+
+Table `dbo.cabinet_nfc_card` holds one row per card per verification (`verification_id`, `area`, `card_position` INNER/OUTER, `uid`). Its `UNIQUE (uid, area)` key lets each physical card be verified once in Freezer Pre and once in Freezer Post, and also stops a card used as Outer on one cabinet from appearing as Inner on another. The verification row and both card rows are written in one transaction.
+
+**MaterialBarcode index (required before deploying the cross-check):** run `database/migrations/002_materialbarcode_serial2_index.sql` at a shift change. It checks SQL Agent jobs, creates the small filtered index `IX_MaterialBarcode_Serial2` (lookups go from ~1.4 s to < 1 ms) and shows how to verify it. Without the index every save waits ~1.4 s and scans a 387 MB index.
+
+**Existing databases:** run `database/migrations/001_card_uid_unique.sql`. It creates the table, backfills it from existing records (the first verification of each card wins) and lists any duplicates already in the data.
 
 ## Validation rules
 
 | Rule                                                                            | Where enforced                                         |
 | ------------------------------------------------------------------------------- | ------------------------------------------------------ |
 | Barcode matches `^F4\d{13}$` (case-insensitive input, normalized to upper case) | UI, server, Android app                                |
-| Scan order: barcode, then Inner, then Outer                                     | UI                                                     |
+| Scan order: barcode (Post only), then Inner, then Outer                         | UI                                                     |
 | Inner and Outer NFC values must be identical (compared after trimming)          | UI, server, Android app, and indirectly the data model |
 | Inner and Outer must be two different physical cards                            | UI                                                     |
 | Area must be `FREEZER_PRE` or `FREEZER_POST`                                    | UI, server, Android app, database                      |
-| One record per barcode per area                                                 | Database unique constraint (HTTP 409 on duplicate)     |
+| One record per barcode in Freezer Post                                          | Database unique index (HTTP 409 on duplicate)          |
+| Inner and Outer card UIDs present, different and not all-zero (`00:00:00:00` = failed read) | UI, server, Android app                  |
+| Each card UID verified once per area                                            | Database unique key on `cabinet_nfc_card` (HTTP 409)   |
+| Card UID not already on a body in `MaterialBarcode.Serial2`                     | Server, Android app (HTTP 409; 503 if the lookup times out after 5 s) |
 
-NFC values are the **20-digit serial** stored in the card's NDEF text record. The card's hardware UID is used only to detect the same card being tapped twice; it is not compared or stored.
+NFC values are the **20-digit serial** stored in the card's NDEF text record; the Inner and Outer cards of one cabinet carry the same serial. The card's hardware **UID** is unique to every card: it is stored, used to reject the same card tapped twice, and used to block a card from being verified twice in an area. An all-zero UID such as `00:00:00:00` comes from a failed read and is rejected; the operator taps the card again.
 
 ## NFC and barcode reading
 
@@ -188,6 +202,8 @@ Request:
   "foamingBarcode": "F41234567890123",
   "innerNfc": "12345678901234567890",
   "outerNfc": "12345678901234567890",
+  "innerNfcMac": "04:A1:B2:C3:D4:E5:F6",
+  "outerNfcMac": "04:11:22:33:44:55:66",
   "area": "FREEZER_PRE"
 }
 ```
@@ -196,7 +212,7 @@ Request:
 | ------ | ----------------------------------------------------------------------------------- |
 | `201`  | Saved                                                                               |
 | `400`  | Validation failed (barcode format, missing or mismatching NFC values, invalid area) |
-| `409`  | Barcode already verified in this area                                               |
+| `409`  | Card UID or barcode already verified in this area (`code`: `DUPLICATE_CARD` / `DUPLICATE_BARCODE`) |
 | `500`  | Server or database error                                                            |
 
 Response body: `{ "success": true | false, "message": "..." }`
@@ -238,7 +254,9 @@ The APK contains the UI and talks to SQL Server directly. No PC server is needed
    CREATE LOGIN cabinet_app WITH PASSWORD = 'choose-a-strong-password';
    USE CabinetValidation;   -- your database name
    CREATE USER cabinet_app FOR LOGIN cabinet_app;
-   GRANT INSERT ON dbo.cabinet_nfc_verification TO cabinet_app;
+   GRANT SELECT, INSERT ON dbo.cabinet_nfc_verification TO cabinet_app;
+   GRANT SELECT, INSERT ON dbo.cabinet_nfc_card TO cabinet_app;
+   GRANT SELECT ON dbo.MaterialBarcode (Serial, Serial2) TO cabinet_app;
    ```
 2. **Build the APK:** push the repo to GitHub, open **Actions**, run **Build Android APK**, and download `app-debug.apk` from the run's artifacts. (To build locally: build the frontend, copy `frontend/dist` to `android/app/src/main/assets/www`, then run `gradle assembleDebug` in `android/`.)
 3. **Install:** copy the APK to the TC22 and open it. Allow installing from the source if prompted. Turn on NFC in Android settings.
@@ -248,7 +266,7 @@ The APK contains the UI and talks to SQL Server directly. No PC server is needed
 ## Security notes
 
 - No login system: the app is designed for fixed factory workstations. Restrict network access to the factory LAN.
-- The Android app stores database settings, including the SQL password, privately on the device. Use a dedicated SQL login with `INSERT`-only permission on the one table, not an administrator account.
+- The Android app stores database settings, including the SQL password, privately on the device. Use a dedicated SQL login with only `SELECT` and `INSERT` on the two tables (plus `SELECT` on `MaterialBarcode.Serial, Serial2`), not an administrator account.
 - All SQL uses parameterized queries.
 - Debug-signed APK: suitable for internal sideloading; use a release signing key and an MDM for wider rollout.
 

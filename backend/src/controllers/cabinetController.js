@@ -3,6 +3,7 @@ import { saveCabinetScan } from "../services/cabinetService.js";
 import { normalizeNfc, normalizeCardId } from "../utils/nfc.js";
 
 const ALLOWED_AREAS = ["FREEZER_PRE", "FREEZER_POST"];
+const MAX_NFC_LENGTH = 255;
 
 export async function createCabinetScan(req, res, next) {
   try {
@@ -52,6 +53,14 @@ export async function createCabinetScan(req, res, next) {
       });
     }
 
+    // Columns are VARCHAR(255); longer input would fail in SQL with a 500.
+    if (inner.length > MAX_NFC_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: "NFC value is too long.",
+      });
+    }
+
     // Check Inner and Outer NFC matching
     if (inner !== outer) {
       return res.status(400).json({
@@ -71,12 +80,18 @@ export async function createCabinetScan(req, res, next) {
       });
     }
 
-    // Freezer Pre requires Outer NFC card UID
-    if (area === "FREEZER_PRE" && !outerMac) {
+    // Every card has a unique UID, used to block a card being verified twice in an area.
+    if (!innerMac || !outerMac) {
       return res.status(400).json({
         success: false,
-        message:
-          "Outer NFC card ID (UID) is missing. Tap the Outer card with the NFC reader.",
+        message: `${!innerMac ? "Inner" : "Outer"} NFC card ID (UID) is missing. Tap the card with the NFC reader.`,
+      });
+    }
+
+    if (innerMac === outerMac) {
+      return res.status(400).json({
+        success: false,
+        message: "Inner and Outer are the same physical card. Tap the Outer NFC card.",
       });
     }
 
